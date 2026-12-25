@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Air Slicer</title>
+<style>
+body{margin:0;background:#14102b;color:#f4f2ff;font:18px/1.5 system-ui,sans-serif}
+main{max-width:30rem;margin:auto;padding:2rem 1.25rem}
+h1{font-size:3rem;margin:0;border-bottom:6px solid;border-image:linear-gradient(90deg,#ff3b5c 50%,#2ec5ff 50%) 1}
+label{display:block;margin:1.2rem 0 .3rem}
+input,select,button{font:inherit;width:100%;box-sizing:border-box;padding:.7rem;border-radius:6px;border:1px solid #6a619c;background:#221b45;color:inherit}
+button{margin-top:1.5rem;background:#f4f2ff;color:#14102b;font-weight:700}
+button:disabled{opacity:.4}
+canvas{position:fixed;left:-9999px}
+</style></head><body><main>
+<h1>Air Slicer</h1>
+<label for="f">Song file</label><input id="f" type="file" accept="audio/*">
+<label for="b">BPM (filled in for you, change if it feels wrong)</label><input id="b" type="number" min="60" max="220">
+<label for="o">Offset in ms (higher makes blocks arrive later)</label><input id="o" type="number" value="0" step="10">
+<button id="go" disabled>Enter VR</button>
+<p id="s" role="status">Pick a song to start.</p>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id), say=t=>$('s').textContent=t;
+let ac,buffer,onset=[],hop,notes=[],src,startAt=0,playing=false,score=0,combo=0,headY=1.5,level=1;
+
+$('f').onchange=async e=>{
+  const file=e.target.files[0]; if(!file)return;
+  $('go').disabled=true; say('Listening to the song…');
+  try{
+    ac=ac||new AudioContext();
+    buffer=await ac.decodeAudioData(await file.arrayBuffer());
+    analyze(); $('go').disabled=false; say('Ready. Put on your headset and press Enter VR.');
+  }catch(err){say('Could not read that file. Try an MP3 or WAV.');}
+};
+
+function analyze(){
+  const x=buffer.getChannelData(0), n=512; hop=n/buffer.sampleRate;
+  let lp=0,pl=0,ph=0; onset=[];
+  for(let i=0;i+n<=x.length;i+=n){
+    let lo=0,hi=0;
+    for(let j=i;j<i+n;j++){lp+=.03*(x[j]-lp);lo+=lp*lp;const h=x[j]-lp;hi+=h*h;}
+    const l=Math.log(1+lo*20),h=Math.log(1+hi*5);
+    onset.push(Math.max(0,l-pl)+Math.max(0,h-ph)*.6); pl=l;ph=h;
+  }
+  let best=0,bpm=120;
+  for(let t=80;t<=180;t+=.5){
+    const lag=60/t/hop; let s=0;
+    for(let i=Math.ceil(lag*2);i<onset.length;i++){
+      const a=Math.round(i-lag),c=Math.round(i-lag*2);
+      s+=onset[i]*(onset[a]+.5*onset[c]);
+    }
+    if(s>best){best=s;bpm=t;}
+  }
+  $('b').value=Math.round(bpm);
+}
+
+const at=t=>{const i=Math.round(t/hop);return Math.max(onset[i-2]||0,onset[i-1]||0,onset[i]||0,onset[i+1]||0,onset[i+2]||0);};
+
+function makeMap(){
+  const beat=60/(+$('b').value||120);
+  const step=beat*[1,.5,.25,.25,.25][level], minGap=[.6,.32,.18,.12,.09][level], thresh=[1.3,1.1,.9,.65,.4][level];
+  let phase=0,best=-1;
+  for(let p=0;p<beat;p+=.01){
+    let s=0; for(let t=p;t<buffer.duration;t+=beat)s+=at(t);
+    if(s>best){best=s;phase=p;}
+  }
+  const out=[]; let last=-9,hand=0; const dir=[0,0];
+  for(let t=phase;t<buffer.duration-.5;t+=step){
+    const i=Math.round(t/hop), w=onset.slice(Math.max(0,i-90),i+90);
+    const mean=w.reduce((a,v)=>a+v,0)/(w.length||1);
+    if(t<1||t-last<minGap||at(t)<mean*thresh*2+.05)continue;
+    dir[hand]^=1;
+    let d=dir[hand]; // 0 up, 1 down
+    if(level>0&&Math.random()<.2)d=hand?3:2; // out to the side
+    out.push({t,hand,d,x:(hand?.25:-.25)+(Math.random()-.5)*.2,y:-.45+Math.random()*.3});
+    if(level===4&&at(t)>mean*3+.1){const o=1-hand;dir[o]^=1;out.push({t,hand:o,d:dir[o],x:o?.3:-.3,y:out[out.length-1].y});}
+    hand^=1; last=t;
+  }
+  return out;
+}
+
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.xr.enabled=true; document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0x0c0922);
+const camera=new THREE.PerspectiveCamera(70,1,.05,60);
+const grid=new THREE.GridHelper(40,40,0x6a619c,0x2a2255); scene.add(grid);
+const COL=[0xff3b5c,0x2ec5ff], DIRS=[[0,1],[0,-1],[-1,0],[1,0]];
+const mat=c=>new THREE.MeshBasicMaterial({color:c});
+
+const hands=[0,1].map(i=>{
+  const c=renderer.xr.getController(i), h={c,side:i,tip:null,pad:null};
+  const blade=new THREE.Mesh(new THREE.BoxGeometry(.025,.025,1),mat(COL[i])); blade.position.z=-.5; c.add(blade);
+  c.addEventListener('connected',e=>{h.side=e.data.handedness==='right'?1:0;h.pad=e.data.gamepad;blade.material.color.set(COL[h.side]);});
+  scene.add(c); return h;
+});
+
+const hud=document.createElement('canvas'); hud.width=512;hud.height=128;
+const tex=new THREE.CanvasTexture(hud);
+const panel=new THREE.Mesh(new THREE.PlaneGeometry(2,.5),new THREE.MeshBasicMaterial({map:tex,transparent:true}));
+panel.position.set(0,2.4,-4); scene.add(panel);
+function draw(extra){
+  const g=hud.getContext('2d'); g.clearRect(0,0,512,128);
+  g.fillStyle='#fff';g.textAlign='center';g.font='bold 48px sans-serif';
+  g.fillText(extra||`${score}   x${combo}`,256,80); tex.needsUpdate=true;
+}
+
+function block(n){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(.28,.28,.28),mat(COL[n.hand]));
+  const a=new THREE.Mesh(new THREE.CircleGeometry(.1,3),mat(0xffffff));
+  a.position.z=.142; a.rotation.z=Math.atan2(DIRS[n.d][1],DIRS[n.d][0]); m.add(a);
+  scene.add(m); return m;
+}
+
+const NAMES=['Easy','Normal','Hard','Expert','Expert+'];
+const menu=new THREE.Group(), buttons=[], ray=new THREE.Raycaster(); scene.add(menu);
+function button(w,h,x,y,z,label,act){
+  const cv=document.createElement('canvas'); cv.width=w*400; cv.height=h*400;
+  const map=new THREE.CanvasTexture(cv);
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,.06),[0,1,2,3,4,5].map(i=>i===4?new THREE.MeshBasicMaterial({map}):mat(0x4a3f80)));
+  m.position.set(x,y,z); m.userData={act,label,cv,map,z}; menu.add(m);
+  if(act)buttons.push(m);
+  return m;
+}
+function paint(m,on){
+  const {cv,map,label}=m.userData, g=cv.getContext('2d');
+  g.fillStyle=on?'#f4f2ff':'#221b45'; g.fillRect(0,0,cv.width,cv.height);
+  g.fillStyle=on?'#14102b':'#f4f2ff'; g.textAlign='center'; g.textBaseline='middle';
+  g.font=`bold ${Math.min(52,cv.height*.45)}px sans-serif`;
+  g.fillText(typeof label==='function'?label():label,cv.width/2,cv.height/2); map.needsUpdate=true;
+}
+const refresh=()=>menu.children.forEach(m=>paint(m,m.userData.on&&m.userData.on()));
+NAMES.forEach((name,i)=>{
+  const x=(i-2)*.42;
+  const m=button(.39,.22,x,1.55,-1.8+Math.abs(i-2)*.08,name,()=>level=i);
+  m.rotation.y=-(i-2)*.15; m.userData.on=()=>level===i;
+});
+const nudge=(id,by)=>()=>$(id).value=+$(id).value+by;
+button(.22,.18,-.55,1.25,-1.8,'-',nudge('b',-1));
+button(.8,.18,0,1.25,-1.8,()=>'BPM '+$('b').value);
+button(.22,.18,.55,1.25,-1.8,'+',nudge('b',1));
+button(.22,.18,-.55,1.02,-1.8,'-',nudge('o',-10));
+button(.8,.18,0,1.02,-1.8,()=>'Offset '+$('o').value+' ms');
+button(.22,.18,.55,1.02,-1.8,'+',nudge('o',10));
+button(.9,.24,0,.72,-1.75,'Play',start);
+refresh();
+
+const pointed=h=>{
+  const o=new THREE.Vector3(), d=new THREE.Vector3(0,0,-1).applyQuaternion(h.c.getWorldQuaternion(new THREE.Quaternion()));
+  h.c.getWorldPosition(o); ray.set(o,d); const hit=ray.intersectObjects(buttons)[0]; return hit&&hit.object;
+};
+hands.forEach(h=>{
+  h.c.addEventListener('selectstart',()=>{if(playing)return;const m=pointed(h);if(m){m.userData.act();refresh();}});
+  h.c.addEventListener('squeezestart',()=>{if(playing)stop('Stopped');});
+});
+
+function clear(){notes.forEach(n=>n.m&&scene.remove(n.m));}
+function stop(msg){
+  playing=false; src.stop(); clear(); notes=[]; menu.visible=true; draw(msg);
+}
+function start(){
+  clear(); notes=makeMap(); score=combo=0; draw(); menu.visible=false;
+  src=ac.createBufferSource(); src.buffer=buffer; src.connect(ac.destination);
+  startAt=ac.currentTime+3; src.start(startAt); playing=true;
+}
+
+function frame(){
+  const t=ac.currentTime-startAt-(+$('o').value||0)/1000;
+  const cam=renderer.xr.getCamera(camera);
+  if(t<-1.5&&cam.position.y>.5)headY=cam.position.y;
+  const blades=hands.map(h=>{
+    const pts=[.25,.5,.75,1].map(d=>h.c.localToWorld(new THREE.Vector3(0,0,-d)));
+    const old=h.tip||pts; h.tip=pts; return {h,pts,old};
+  });
+  if(menu.visible){
+    const over=hands.map(pointed);
+    buttons.forEach(m=>m.position.z=m.userData.z+(over.includes(m)?.07:0));
+  }
+  for(const n of notes){
+    if(n.done||n.t-t>2.5)continue;
+    if(!n.m)n.m=block(n);
+    n.m.position.set(n.x,headY+n.y,-.6-(n.t-t)*5);
+    const box=new THREE.Box3().setFromCenterAndSize(n.m.position,new THREE.Vector3(.34,.34,.45));
+    for(const b of blades){
+      const hit=b.pts.some((p,i)=>[0,.33,.66,1].some(k=>box.containsPoint(b.old[i].clone().lerp(p,k))));
+      if(!hit)continue;
+      const mv=b.pts[3].clone().sub(b.old[3]);
+      const good=b.h.side===n.hand&&mv.length()>.02&&(mv.x*DIRS[n.d][0]+mv.y*DIRS[n.d][1])/mv.length()>.3;
+      if(good){combo++;score+=100+Math.min(combo,50)*2;}else combo=0;
+      const a=b.h.pad&&b.h.pad.hapticActuators; if(a&&a[0])a[0].pulse(good?.8:.3,good?60:150);
+      n.done=true; scene.remove(n.m); draw(); break;
+    }
+    if(!n.done&&t-n.t>.3){n.done=true;combo=0;scene.remove(n.m);draw();}
+  }
+  if(playing&&t>buffer.duration)stop('Final score '+score);
+  renderer.render(scene,camera);
+}
+
+$('go').onclick=async()=>{
+  if(!navigator.xr){say('No VR here. Open this page in the Quest browser from an https link.');return;}
+  try{
+    const session=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local-floor']});
+    renderer.xr.setReferenceSpaceType('local-floor');
+    await renderer.xr.setSession(session);
+    await ac.resume();
+    menu.visible=true; draw('Air Slicer');
+    renderer.setAnimationLoop(frame);
+    session.addEventListener('end',()=>{if(playing)stop('');renderer.setAnimationLoop(null);say(`Score: ${score}. Press Enter VR to go again.`);});
+  }catch(err){say('VR did not start: '+err.message);}
+};
+</script></body></html>
